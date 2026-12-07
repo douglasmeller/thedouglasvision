@@ -179,6 +179,7 @@ recuo das listas. Ou seja: o Jarvis escreveu um HTML que, dentro deste app, não
 **Correção, em duas frentes:**
 - **Ensinar o Jarvis**: a descrição da tool `update_note`/`create_note` passa a trazer o formato de
   bloco do TDV, com exemplo curto de cada um, e a instrução de nunca usar `<h2>`/`<p>` soltos.
+- **Checklist (06/12, a pedido):** o Jarvis não conhecia o bloco de checklist do TDV. Agora escreve `<check>item</check>` / `<check done>item</check>` e o servidor expande no HTML exato do editor (`.tdv-check-row`, caixinha com `checked` e texto riscado quando feito). Na leitura (`list_notes`, retorno do `update_note`) os itens voltam como `[ ] texto` / `[x] texto`, pra ele não perder as caixinhas ao reescrever uma nota. Aceita também o improviso `<div>[ ] item</div>`.
 - **Rede de proteção no app**: regras de CSS próprias dentro do editor pra `h1..h6`, `p`, `ul/ol`,
   `blockquote` etc., convertendo o HTML genérico num visual decente mesmo se vier de fora (colar de
   outro lugar cai no mesmo problema hoje). Melhor ainda: normalizar na entrada, convertendo `<h2>`

@@ -39,6 +39,7 @@ const BLOCK_FORMAT = `Formato do corpo: HTML dos blocos do editor do TDV, um blo
 - Destaque: <b>negrito</b> e <i>itálico</i>.
 - Citação: <div class="tdv-quote" style="border-left:3px solid #334155;padding-left:14px;margin:6px 0;font-style:italic;color:#CBD5E1;">Texto</div>.
 - Divisor: <hr class="tdv-divider" style="border:none;border-top:1px solid #1E2A45;margin:14px 0;">.
+- Checklist (as caixinhas clicáveis do TDV): <check>item</check> pra pendente e <check done>item</check> pra já feito, um item por linha. Use SEMPRE que ele pedir checklist, lista de verificação, to-do ou caixinhas dentro de uma nota — o servidor converte no bloco real do editor. NUNCA simule com <ul>, ☐, "[ ]" ou "- [ ]".
 NUNCA use <h1>..<h6> ou <p> soltos, markdown (#, **, -) nem linhas de ===== / ----- pra separar seções: o editor não desenha nada disso e a nota vira um bloco espremido. Não use emojis, a menos que o Sr. Douglas peça.`;
 
 const TOOLS = [
@@ -199,7 +200,9 @@ const TOOLS = [
     name: "update_note",
     description: "Edita uma anotação pelo id (use list_notes pra achar). Também serve pra mover a nota de pasta. "
       + "A versão anterior é guardada sozinha antes de gravar, então dá pra desfazer no app. "
-      + "Ao REORGANIZAR uma nota existente, preserve todo o conteúdo — não resuma nem invente. " + BLOCK_FORMAT,
+      + "Ao REORGANIZAR uma nota existente, preserve todo o conteúdo — não resuma nem invente. "
+      + "Ao ler uma nota, os itens de checklist aparecem como \"[ ] texto\" (pendente) e \"[x] texto\" (feito); ao reescrever a nota, devolva-os como <check>texto</check> e <check done>texto</check> pra não perder as caixinhas nem o estado delas. "
+      + BLOCK_FORMAT,
     input_schema: {
       type: "object",
       properties: {
@@ -511,10 +514,38 @@ function eventFieldsFromInput(input: EventRow, partial: boolean): { patch?: Even
   return { patch };
 }
 
+// Linha de checklist IDÊNTICA à que o editor do TDV gera (_makeCheckRow + o clique no checkbox):
+// caixinha com o atributo "checked" e, se feito, o texto riscado e apagado. Se sair diferente, o
+// app não reconhece como checklist (ou abre com a caixinha vazia e o texto riscado).
+function checkRowHtml(text: string, done: boolean): string {
+  const inner = String(text || "").replace(/<\/?(div|p|ul|ol|li|br|check)\b[^>]*>/gi, " ").replace(/\s+/g, " ").trim() || "\u200b";
+  return '<div class="tdv-check-row" style="display:flex;align-items:flex-start;gap:8px;margin:2px 0;">'
+    + '<input type="checkbox" contenteditable="false" style="margin-top:3px;flex-shrink:0;cursor:pointer;"' + (done ? " checked" : "") + ">"
+    + '<span class="tdv-check-text" style="flex:1;min-width:0;outline:none;' + (done ? "text-decoration:line-through;opacity:0.5;" : "") + '">' + inner + "</span></div>";
+}
+
+// O modelo escreve <check>item</check> / <check done>item</check>; aqui vira o bloco real. Também
+// aceita o que ele costuma improvisar (<div>[ ] item</div>, <div>- [x] item</div>) pra nunca sair
+// um "[ ]" solto na nota.
+function expandChecklists(content: unknown): string {
+  return String(content ?? "")
+    .replace(/<check\b([^>]*)>([\s\S]*?)<\/check\s*>/gi, (_m, attrs: string, text: string) =>
+      checkRowHtml(text, /\b(done|checked)\b/i.test(attrs) && !/=\s*["']?(false|0|no)\b/i.test(attrs)))
+    .replace(/<div>\s*(?:[-*]\s*)?\[( |x|X)\]\s*([\s\S]*?)<\/div>/g, (_m, mark: string, text: string) =>
+      checkRowHtml(text, mark.toLowerCase() === "x"));
+}
+
 // O corpo das notas é HTML (editor rich text). Pra devolver ao modelo como texto legível —
-// e pra nunca realimentar marcação que ele possa tentar imitar — tira as tags.
+// e pra nunca realimentar marcação que ele possa tentar imitar — tira as tags. Itens de checklist
+// viram "[ ] texto" / "[x] texto" pra ele enxergar o estado (e conseguir devolver igual ao reescrever).
 function htmlToPlain(html: string): string {
   return String(html || "")
+    .replace(/<div\b[^>]*class="[^"]*tdv-check-row[^"]*"[^>]*>([\s\S]*?)<\/div>/gi, (_m, inner: string) => {
+      const done = /<input\b[^>]*\bchecked\b/i.test(inner) || /line-through/i.test(inner);
+      const text = inner.replace(/<input\b[^>]*>/gi, "").replace(/<[^>]+>/g, "").replace(/\u200b/g, "").trim();
+      return "\n" + (done ? "[x] " : "[ ] ") + text + "\n";
+    })
+    .replace(/\u200b/g, "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|li|tr|h[1-6])>/gi, "\n")
     .replace(/<[^>]+>/g, "")
@@ -704,7 +735,7 @@ async function executeTool(sb: SupabaseClient, userId: string, name: string, inp
       }
       const row = {
         id: genId("nt"), user_id: userId, title: input.title,
-        content: input.content || "", updated_at: new Date().toISOString(), folder_id: folderId,
+        content: expandChecklists(input.content), updated_at: new Date().toISOString(), folder_id: folderId,
       };
       const { data, error } = await sb.from("notes").insert(row).select();
       if (error) return { error: error.message };
@@ -727,13 +758,14 @@ async function executeTool(sb: SupabaseClient, userId: string, name: string, inp
       const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
       if (input.title !== undefined) patch.title = input.title;
       if (input.content !== undefined) {
+        const novo = expandChecklists(input.content);
         if (input.append) {
           const { data: cur, error: readErr } = await sb.from("notes").select("content").eq("id", input.id).maybeSingle();
           if (readErr) return { error: readErr.message };
           if (!cur) return { error: "Nenhuma anotação com esse id foi encontrada (ou não pertence a você)." };
-          patch.content = (cur.content || "") + input.content;
+          patch.content = (cur.content || "") + novo;
         } else {
-          patch.content = input.content;
+          patch.content = novo;
         }
       }
       if (input.folder_name !== undefined) {
@@ -962,7 +994,7 @@ DATA DE HOJE: ${todayISO} (${todayFull}), horário de Brasília. Essa é a data 
 O TheDouglasVision é o sistema pessoal do Sr. Douglas, e você tem ferramentas pra consultar e modificar as áreas dele:
 - Tarefas: criar, editar, concluir e listar (com prazo, prioridade e lista)
 - Agenda: compromissos com data e hora
-- Anotações: bloco de notas pessoal, organizável em pastas (aninháveis) — use folder_name em create_note/update_note/list_notes pra criar, mover ou filtrar por pasta
+- Anotações: bloco de notas pessoal, organizável em pastas (aninháveis) — use folder_name em create_note/update_note/list_notes pra criar, mover ou filtrar por pasta. Dentro do corpo da nota você pode inserir o checklist do TDV (caixinhas clicáveis) com <check>item</check> / <check done>item</check>
 - Ações: a lista de papéis da B3 que ele acompanha
 - Notícias: o resumo diário dos sites que ele segue
 
